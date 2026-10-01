@@ -1,0 +1,335 @@
+name: Autograding Tests
+'on':
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+permissions:
+  checks: write
+  actions: read
+  contents: read
+jobs:
+  run-autograding-tests:
+    runs-on: ubuntu-latest
+    # One step per test case, so a student who gets most of the way earns most
+    # of the points. `autograding-command-grader` awards a step's `max-score`
+    # or nothing, so scoring a whole file at once turned one failing case into
+    # a zero for everything that file covers.
+    #
+    # The points still add up the same way per feature -- 10 for
+    # initialization, 20 for create, 25 for read and write, 15 each for unlink,
+    # errors, and stress -- and to 100 overall. Where a feature's points do not
+    # divide evenly across its cases, the case the rest of the file depends on
+    # gets the extra point.
+    #
+    # The cases in a file share one log image and run in source order, each
+    # reopening what the last one left, which is how they check that updates
+    # reach the disk. So these steps have to stay in that order, and a bug that
+    # corrupts the log can still fail a later case in the same file.
+    #
+    # Each command carries the two variables CTest would set, because the
+    # grader runs it under an environment it builds itself from PATH and HOME
+    # alone; a job-level `env:` never reaches it. `build/src` holds both the
+    # configured lfs.py and, for a C implementation, liblfs.so.
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+      with:
+        submodules: true
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
+    - name: Install packages
+      run: pip install -U pytest pytest-cmake
+    - name: Configure CMake
+      run: cmake -B ${{github.workspace}}/build -DCMAKE_PREFIX_PATH="$(python -c 'import sys; print(sys.prefix)')"
+    - name: Build
+      run: cmake --build ${{github.workspace}}/build
+    - name: 'Initialization: log length'
+      id: init-journal-length
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Initialization: log length'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_init.py::test_empty_journal_length
+        timeout: 2
+        max-score: 4
+    - name: 'Initialization: root . and ..'
+      id: init-root-contents
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Initialization: root . and ..'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_init.py::test_root_directory_contents
+        timeout: 2
+        max-score: 3
+    - name: 'Initialization: root stat'
+      id: init-root-stat
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Initialization: root stat'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_init.py::test_root_directory_stat
+        timeout: 2
+        max-score: 3
+    - name: 'Create: empty file'
+      id: create-empty-file
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Create: empty file'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_create.py::test_create_empty_file
+        timeout: 2
+        max-score: 4
+    - name: 'Create: stat an empty file'
+      id: create-stat-empty-file
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Create: stat an empty file'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_create.py::test_stat_empty_file
+        timeout: 2
+        max-score: 4
+    - name: 'Create: directory'
+      id: create-directory
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Create: directory'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_create.py::test_create_directory
+        timeout: 2
+        max-score: 3
+    - name: 'Create: name too long fails'
+      id: create-long-name
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Create: name too long fails'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_create.py::test_create_long_name
+        timeout: 2
+        max-score: 3
+    - name: 'Create: duplicate name succeeds'
+      id: create-duplicate-name
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Create: duplicate name succeeds'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_create.py::test_create_duplicate_name
+        timeout: 2
+        max-score: 3
+    - name: 'Create: duplicate name of another type'
+      id: create-duplicate-name-other-type
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Create: duplicate name of another type'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_create.py::test_create_duplicate_name_other_type
+        timeout: 2
+        max-score: 3
+    - name: 'Write: one block'
+      id: write-single
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Write: one block'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_read_write.py::test_single_write
+        timeout: 2
+        max-score: 5
+    - name: 'Write: invalid inode and block'
+      id: write-invalid
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Write: invalid inode and block'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_read_write.py::test_invalid_write
+        timeout: 2
+        max-score: 4
+    - name: 'Read: one block'
+      id: read-single
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Read: one block'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_read_write.py::test_single_read
+        timeout: 2
+        max-score: 4
+    - name: 'Write: second block'
+      id: write-second
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Write: second block'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_read_write.py::test_second_write
+        timeout: 2
+        max-score: 4
+    - name: 'Write: past a hole'
+      id: write-skip
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Write: past a hole'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_read_write.py::test_skip_write
+        timeout: 2
+        max-score: 4
+    - name: 'Read: a hole reads as zeros'
+      id: read-skip
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Read: a hole reads as zeros'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_read_write.py::test_skip_read
+        timeout: 2
+        max-score: 4
+    - name: 'Unlink: empty file'
+      id: unlink-empty-file
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Unlink: empty file'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_unlink.py::test_unlink_empty_file
+        timeout: 2
+        max-score: 3
+    - name: 'Unlink: empty directory'
+      id: unlink-empty-directory
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Unlink: empty directory'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_unlink.py::test_unlink_empty_directory
+        timeout: 2
+        max-score: 3
+    - name: 'Unlink: non-empty directory fails'
+      id: unlink-nonempty-directory
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Unlink: non-empty directory fails'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_unlink.py::test_unlink_nonempty_directory
+        timeout: 2
+        max-score: 3
+    - name: 'Unlink: absent name succeeds'
+      id: unlink-nonexistent-file
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Unlink: absent name succeeds'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_unlink.py::test_unlink_nonexistent_file
+        timeout: 2
+        max-score: 2
+    - name: 'Unlink: frees the inode'
+      id: unlink-frees-inode
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Unlink: frees the inode'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_unlink.py::test_unlink_frees_inode
+        timeout: 2
+        max-score: 2
+    - name: 'Unlink: freed inode stays freed'
+      id: unlink-frees-inode-on-disk
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Unlink: freed inode stays freed'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_unlink.py::test_unlink_frees_inode_on_disk
+        timeout: 2
+        max-score: 2
+    - name: 'Error: lookup on unused inode'
+      id: error-lookup-inode
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Error: lookup on unused inode'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_simple_errors.py::test_lookup_invalid_inode
+        timeout: 2
+        max-score: 3
+    - name: 'Error: stat on unused inode'
+      id: error-stat-inode
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Error: stat on unused inode'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_simple_errors.py::test_stat_invalid_inode
+        timeout: 2
+        max-score: 3
+    - name: 'Error: read on unused inode'
+      id: error-read-inode
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Error: read on unused inode'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_simple_errors.py::test_read_invalid_inode
+        timeout: 2
+        max-score: 3
+    - name: 'Error: read past end of file'
+      id: error-read-past-end
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Error: read past end of file'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_simple_errors.py::test_read_past_file_end
+        timeout: 2
+        max-score: 3
+    - name: 'Error: read a negative block'
+      id: error-read-before-begin
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Error: read a negative block'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_simple_errors.py::test_read_before_file_begin
+        timeout: 2
+        max-score: 3
+    - name: 'Stress: fill the root directory'
+      id: stress-fill-directory
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Stress: fill the root directory'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_stress.py::test_fill_directory
+        timeout: 5
+        max-score: 8
+    - name: 'Stress: 200 nested directories'
+      id: stress-directory-tree
+      uses: classroom-resources/autograding-command-grader@v1
+      with:
+        test-name: 'Stress: 200 nested directories'
+        setup-command: ''
+        command: env PYTHONPATH=build/src LD_LIBRARY_PATH=build/src python -m pytest test/test_stress.py::test_directory_tree
+        timeout: 5
+        max-score: 7
+    - name: Autograding Reporter
+      uses: classroom-resources/autograding-grading-reporter@v1
+      env:
+        INIT-JOURNAL-LENGTH_RESULTS: "${{steps.init-journal-length.outputs.result}}"
+        INIT-ROOT-CONTENTS_RESULTS: "${{steps.init-root-contents.outputs.result}}"
+        INIT-ROOT-STAT_RESULTS: "${{steps.init-root-stat.outputs.result}}"
+        CREATE-EMPTY-FILE_RESULTS: "${{steps.create-empty-file.outputs.result}}"
+        CREATE-STAT-EMPTY-FILE_RESULTS: "${{steps.create-stat-empty-file.outputs.result}}"
+        CREATE-DIRECTORY_RESULTS: "${{steps.create-directory.outputs.result}}"
+        CREATE-LONG-NAME_RESULTS: "${{steps.create-long-name.outputs.result}}"
+        CREATE-DUPLICATE-NAME_RESULTS: "${{steps.create-duplicate-name.outputs.result}}"
+        CREATE-DUPLICATE-NAME-OTHER-TYPE_RESULTS: "${{steps.create-duplicate-name-other-type.outputs.result}}"
+        WRITE-SINGLE_RESULTS: "${{steps.write-single.outputs.result}}"
+        WRITE-INVALID_RESULTS: "${{steps.write-invalid.outputs.result}}"
+        READ-SINGLE_RESULTS: "${{steps.read-single.outputs.result}}"
+        WRITE-SECOND_RESULTS: "${{steps.write-second.outputs.result}}"
+        WRITE-SKIP_RESULTS: "${{steps.write-skip.outputs.result}}"
+        READ-SKIP_RESULTS: "${{steps.read-skip.outputs.result}}"
+        UNLINK-EMPTY-FILE_RESULTS: "${{steps.unlink-empty-file.outputs.result}}"
+        UNLINK-EMPTY-DIRECTORY_RESULTS: "${{steps.unlink-empty-directory.outputs.result}}"
+        UNLINK-NONEMPTY-DIRECTORY_RESULTS: "${{steps.unlink-nonempty-directory.outputs.result}}"
+        UNLINK-NONEXISTENT-FILE_RESULTS: "${{steps.unlink-nonexistent-file.outputs.result}}"
+        UNLINK-FREES-INODE_RESULTS: "${{steps.unlink-frees-inode.outputs.result}}"
+        UNLINK-FREES-INODE-ON-DISK_RESULTS: "${{steps.unlink-frees-inode-on-disk.outputs.result}}"
+        ERROR-LOOKUP-INODE_RESULTS: "${{steps.error-lookup-inode.outputs.result}}"
+        ERROR-STAT-INODE_RESULTS: "${{steps.error-stat-inode.outputs.result}}"
+        ERROR-READ-INODE_RESULTS: "${{steps.error-read-inode.outputs.result}}"
+        ERROR-READ-PAST-END_RESULTS: "${{steps.error-read-past-end.outputs.result}}"
+        ERROR-READ-BEFORE-BEGIN_RESULTS: "${{steps.error-read-before-begin.outputs.result}}"
+        STRESS-FILL-DIRECTORY_RESULTS: "${{steps.stress-fill-directory.outputs.result}}"
+        STRESS-DIRECTORY-TREE_RESULTS: "${{steps.stress-directory-tree.outputs.result}}"
+      with:
+        runners: init-journal-length,init-root-contents,init-root-stat,create-empty-file,create-stat-empty-file,create-directory,create-long-name,create-duplicate-name,create-duplicate-name-other-type,write-single,write-invalid,read-single,write-second,write-skip,read-skip,unlink-empty-file,unlink-empty-directory,unlink-nonempty-directory,unlink-nonexistent-file,unlink-frees-inode,unlink-frees-inode-on-disk,error-lookup-inode,error-stat-inode,error-read-inode,error-read-past-end,error-read-before-begin,stress-fill-directory,stress-directory-tree

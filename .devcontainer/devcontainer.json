@@ -1,0 +1,16 @@
+{
+  "name": "C++ and Python Dev Container",
+  "image": "mcr.microsoft.com/devcontainers/cpp:ubuntu-24.04",
+  "features": {
+    "ghcr.io/devcontainers/features/python": {}
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-vscode.cpptools",
+        "ms-python.python"
+      ]
+    }
+  },
+  "postCreateCommand": "pip install pytest pytest-cmake && git submodule init && git submodule update"
+}

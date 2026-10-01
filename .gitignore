@@ -1,0 +1,5 @@
+build
+scripts/roster.txt
+lfstest.log
+__pycache__
+.venv

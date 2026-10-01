@@ -1,0 +1,73 @@
+name: LFS Tests
+'on':
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+permissions:
+  checks: write
+  actions: read
+  contents: read
+jobs:
+  # A gate a student can satisfy from the first commit. Requiring the tests
+  # below instead would leave every pull request unmergeable until the whole
+  # assignment works, so `main` requires this check and reports the other.
+  build:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+      with:
+        submodules: true
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
+    - name: Install packages
+      run: pip install -U pytest pytest-cmake
+    - name: Configure CMake
+      # `find_package(Pytest)` reads share/Pytest/cmake out of the Python
+      # prefix. Naming the prefix is steadier than leaving CMake to infer it
+      # from PATH.
+      run: cmake -B ${{github.workspace}}/build -DCMAKE_PREFIX_PATH="$(python -c 'import sys; print(sys.prefix)')"
+    - name: Build
+      run: cmake --build ${{github.workspace}}/build
+  run-lfs-tests:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout code
+      # The tests are the `test` submodule, UNM-CS587/lfs-testing.
+      uses: actions/checkout@v7
+      with:
+        submodules: true
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
+    - name: Install packages
+      run: pip install -U pytest pytest-cmake
+    - name: Configure CMake
+      run: cmake -B ${{github.workspace}}/build -DCMAKE_PREFIX_PATH="$(python -c 'import sys; print(sys.prefix)')"
+    - name: Build
+      run: cmake --build ${{github.workspace}}/build
+    # The tests in a file share one log image and build on each other, so this
+    # runs them in discovery order rather than under `ctest -j`.
+    - name: LFS Tests
+      run: ctest --test-dir ${{github.workspace}}/build -R 'LFSTest\.' --output-junit lfs-test-results.xml
+      # On a push we want the report below to be what fails the run, so it can
+      # say which test broke. On a pull request from a fork the report can't be
+      # published at all, so a failing ctest has to fail the job right here.
+      continue-on-error: ${{ github.event_name == 'push' }}
+    # dorny/test-reporter needs `checks: write`, and GITHUB_TOKEN is read-only
+    # for pull_request runs originating from a fork. Publishing there would 403
+    # and, with fail-on-error, put a red X on every student pull request.
+    - name: Publish Test Report
+      uses: dorny/test-reporter@v3
+      if: always() && github.event_name == 'push'
+      with:
+        name: 'LFS Test Results'
+        path: 'build/lfs-test-results.xml'
+        reporter: 'java-junit' # CTest's JUnit output matches the schema
+        fail-on-error: 'true'  # Safely fails the workflow run if any tests actually failed
