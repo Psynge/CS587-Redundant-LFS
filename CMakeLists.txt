@@ -15,7 +15,7 @@ enable_testing()
 # The student should set this variable appropriately. A plain set() overrides
 # the cache, so editing the line below always takes effect and passing
 # -DENABLE_LFS_C_LIBRARY=OFF to cmake does nothing.
-set(ENABLE_LFS_C_LIBRARY ON)
+set(ENABLE_LFS_C_LIBRARY OFF)
 
 add_subdirectory(src)
 

@@ -16,6 +16,7 @@
 # inode = LFS_Inode()
 # f.readinto(inode)
 
+import os
 from ctypes import *
 
 class LFS_Checkpoint(Structure):
@@ -44,11 +45,126 @@ class LFSError(Exception):
 class LFS_Log:
     # Open the log file and define any internal state
     def __init__(self, filename):
-        return
+        try:
+            if os.path.exists(filename):
+                self._load(filename)
+            else:
+                self._create(filename)
+        except LFSError:
+            raise
+        except Exception as e:
+            raise LFSError(str(e))
+
+    def _create(self, filename):
+        checkpoint_size = sizeof(LFS_Checkpoint)
+        try:
+            f = open(filename, "w+b")
+        except OSError as e:
+            raise LFSError(str(e))
+        self.f = f
+
+        # loglen tracks the offset where the next append goes. We seek to it
+        # explicitly before every write rather than relying on append mode,
+        # since later operations (creat/write/unlink) need random-access
+        # reads interleaved with appends on this same handle.
+        self.loglen = checkpoint_size
+
+        f.seek(self.loglen)
+        dirblock_offset = self.loglen
+        dirblock = LFS_DirBlock()
+        for entry in dirblock.entries:
+            entry.inum = -1
+        dirblock.entries[0].name = b"."
+        dirblock.entries[0].inum = 0
+        dirblock.entries[1].name = b".."
+        dirblock.entries[1].inum = 0
+        f.write(dirblock)
+        self.loglen = f.tell()
+
+        f.seek(self.loglen)
+        inode_offset = self.loglen
+        inode = LFS_Inode()
+        inode.len = 4096
+        inode.type = LFS_DIRECTORY
+        for i in range(14):
+            inode.blockaddr[i] = -1
+        inode.blockaddr[0] = dirblock_offset
+        f.write(inode)
+        self.loglen = f.tell()
+
+        f.seek(self.loglen)
+        imap_piece_offset = self.loglen
+        imap_piece = LFS_InodeMapEntry()
+        for i in range(16):
+            imap_piece[i] = -1
+        imap_piece[0] = inode_offset
+        f.write(imap_piece)
+        self.loglen = f.tell()
+
+        checkpoint = LFS_Checkpoint()
+        checkpoint.loglen = self.loglen
+        for i in range(256):
+            checkpoint.imapents[i] = -1
+        checkpoint.imapents[0] = imap_piece_offset
+        f.seek(0)
+        f.write(checkpoint)
+        f.flush()
+
+        self.checkpoint = checkpoint
+        self.imap = [-1] * 4096
+        self.imap[0] = inode_offset
+
+    def _load(self, filename):
+        checkpoint_size = sizeof(LFS_Checkpoint)
+        try:
+            f = open(filename, "r+b")
+        except OSError as e:
+            raise LFSError(str(e))
+        self.f = f
+
+        checkpoint = LFS_Checkpoint()
+        f.seek(0)
+        nread = f.readinto(checkpoint)
+        if nread != checkpoint_size:
+            raise LFSError("truncated checkpoint region")
+
+        filesize = os.fstat(f.fileno()).st_size
+        if checkpoint.loglen < checkpoint_size or checkpoint.loglen > filesize:
+            raise LFSError("invalid loglen in checkpoint")
+
+        imap = [-1] * 4096
+        piece_size = sizeof(LFS_InodeMapEntry)
+        for i in range(256):
+            piece_offset = checkpoint.imapents[i]
+            if piece_offset == -1:
+                continue
+            if piece_offset < checkpoint_size or \
+               piece_offset + piece_size > checkpoint.loglen:
+                raise LFSError("invalid inode map piece offset")
+            piece = LFS_InodeMapEntry()
+            f.seek(piece_offset)
+            nread = f.readinto(piece)
+            if nread != piece_size:
+                raise LFSError("truncated inode map piece")
+            for j in range(16):
+                imap[i * 16 + j] = piece[j]
+
+        self.checkpoint = checkpoint
+        self.imap = imap
+        self.loglen = checkpoint.loglen
 
     # Flush and close the log file and any other internal state
     def __del__(self):
-        return
+        # Must raise nothing, even if __init__ failed partway through (in
+        # which case self.f may be missing, or present but half-initialized).
+        try:
+            f = getattr(self, 'f', None)
+            if f is not None and not f.closed:
+                f.flush()
+                os.fsync(f.fileno())
+                f.close()
+        except Exception:
+            pass
 
     # Lookup a name in a directory given by inode number returning an inode
     def lookup(self, pinum, name):
