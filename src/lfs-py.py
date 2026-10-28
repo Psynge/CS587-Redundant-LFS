@@ -216,7 +216,22 @@ class LFS_Log:
 
     # Read from an inode, returning a bytes object of length 4096
     def read(self, inum, block):
-        raise NotImplementedError()
+        inode = self._resolve_inode(inum)
+        if block < 0 or block >= 14:
+            raise LFSError("block out of range")
+        nblocks = inode.len // 4096
+        if block >= nblocks:
+            raise LFSError("block at or past end of file")
+
+        block_offset = inode.blockaddr[block]
+        if block_offset == -1:
+            return bytes(4096)
+
+        self.f.seek(block_offset)
+        data = self.f.read(4096)
+        if len(data) != 4096:
+            raise LFSError("truncated block")
+        return data
 
     # Create a file or directory with a given name in a directory
     def creat(self, pinum, type, name):
