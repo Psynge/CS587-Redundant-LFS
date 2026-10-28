@@ -183,8 +183,26 @@ class LFS_Log:
 
     # Lookup a name in a directory given by inode number returning an inode
     def lookup(self, pinum, name):
-        # Lookup a name in a parent inode, returning the inode number
-        raise NotImplementedError()
+        inode = self._resolve_inode(pinum)
+        if inode.type != LFS_DIRECTORY:
+            raise LFSError("pinum is not a directory")
+
+        name_bytes = name.encode('utf-8')
+        nblocks = inode.len // 4096
+        dirblock = LFS_DirBlock()
+        for i in range(nblocks):
+            block_offset = inode.blockaddr[i]
+            self.f.seek(block_offset)
+            nread = self.f.readinto(dirblock)
+            if nread != sizeof(LFS_DirBlock):
+                raise LFSError("truncated directory block")
+            for entry in dirblock.entries:
+                if entry.inum == -1:
+                    continue
+                if entry.name == name_bytes:
+                    return entry.inum
+
+        raise LFSError("name not found in directory")
 
     # Stat an inode, returning a tuple of the type and size
     def stat(self, inum):
@@ -198,7 +216,22 @@ class LFS_Log:
 
     # Read from an inode, returning a bytes object of length 4096
     def read(self, inum, block):
-        raise NotImplementedError()
+        inode = self._resolve_inode(inum)
+        if block < 0 or block >= 14:
+            raise LFSError("block out of range")
+        nblocks = inode.len // 4096
+        if block >= nblocks:
+            raise LFSError("block at or past end of file")
+
+        block_offset = inode.blockaddr[block]
+        if block_offset == -1:
+            return bytes(4096)
+
+        self.f.seek(block_offset)
+        data = self.f.read(4096)
+        if len(data) != 4096:
+            raise LFSError("truncated block")
+        return data
 
     # Create a file or directory with a given name in a directory
     def creat(self, pinum, type, name):
