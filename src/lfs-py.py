@@ -166,6 +166,34 @@ class LFS_Log:
         except Exception:
             pass
 
+    # Append a ctypes structure to the end of the log and return the offset
+    # it was written at. Does not flush; callers flush once after they've
+    # finished a whole operation (checkpoint write included).
+    def _append(self, struct):
+        offset = self.loglen
+        self.f.seek(offset)
+        self.f.write(struct)
+        self.loglen = self.f.tell()
+        return offset
+
+    # Append fresh inode-map pieces covering the given inode numbers (built
+    # from the current in-memory self.imap), update the checkpoint to point
+    # at them and to the new log end, and flush everything to disk.
+    def _commit_imap(self, changed_inums):
+        piece_indices = sorted(set(inum // 16 for inum in changed_inums))
+        for piece_idx in piece_indices:
+            piece = LFS_InodeMapEntry()
+            base = piece_idx * 16
+            for j in range(16):
+                piece[j] = self.imap[base + j]
+            piece_offset = self._append(piece)
+            self.checkpoint.imapents[piece_idx] = piece_offset
+
+        self.checkpoint.loglen = self.loglen
+        self.f.seek(0)
+        self.f.write(self.checkpoint)
+        self.f.flush()
+
     # Validate inum and return its on-disk inode, raising LFSError if inum
     # is out of range or its inode map slot is unused (-1).
     def _resolve_inode(self, inum):
@@ -235,7 +263,110 @@ class LFS_Log:
 
     # Create a file or directory with a given name in a directory
     def creat(self, pinum, type, name):
-        raise NotImplementedError()
+        pinum_inode = self._resolve_inode(pinum)
+        if pinum_inode.type != LFS_DIRECTORY:
+            raise LFSError("pinum is not a directory")
+
+        name_bytes = name.encode('utf-8')
+        if len(name_bytes) > 27:
+            raise LFSError("name too long")
+
+        nblocks = pinum_inode.len // 4096
+        dirblock = LFS_DirBlock()
+
+        # Idempotency: an existing entry of this name succeeds and changes
+        # nothing, whatever type was asked for.
+        for i in range(nblocks):
+            self.f.seek(pinum_inode.blockaddr[i])
+            nread = self.f.readinto(dirblock)
+            if nread != sizeof(LFS_DirBlock):
+                raise LFSError("truncated directory block")
+            for entry in dirblock.entries:
+                if entry.inum != -1 and entry.name == name_bytes:
+                    return
+
+        # Find a free inode number.
+        new_inum = -1
+        for i in range(4096):
+            if self.imap[i] == -1:
+                new_inum = i
+                break
+        if new_inum == -1:
+            raise LFSError("no inode is free")
+
+        # Find a free slot in an existing block, re-reading each block since
+        # the scan above left dirblock holding the last block it read.
+        free_block_index = -1
+        free_entry_index = -1
+        for i in range(nblocks):
+            self.f.seek(pinum_inode.blockaddr[i])
+            self.f.readinto(dirblock)
+            for j in range(128):
+                if dirblock.entries[j].inum == -1:
+                    free_block_index = i
+                    free_entry_index = j
+                    break
+            if free_block_index != -1:
+                break
+
+        new_blockaddr = list(pinum_inode.blockaddr)
+        if free_block_index != -1:
+            # dirblock already holds the block with the free slot.
+            dirblock.entries[free_entry_index].name = name_bytes
+            dirblock.entries[free_entry_index].inum = new_inum
+            new_block_offset = self._append(dirblock)
+            new_blockaddr[free_block_index] = new_block_offset
+            new_len = pinum_inode.len
+        else:
+            if nblocks >= 14:
+                raise LFSError("pinum is full")
+            newblock = LFS_DirBlock()
+            for entry in newblock.entries:
+                entry.inum = -1
+            newblock.entries[0].name = name_bytes
+            newblock.entries[0].inum = new_inum
+            new_block_offset = self._append(newblock)
+            new_blockaddr[nblocks] = new_block_offset
+            new_len = pinum_inode.len + 4096
+
+        # A new directory child gets its own block holding '.' and '..'.
+        if type == LFS_DIRECTORY:
+            childblock = LFS_DirBlock()
+            for entry in childblock.entries:
+                entry.inum = -1
+            childblock.entries[0].name = b"."
+            childblock.entries[0].inum = new_inum
+            childblock.entries[1].name = b".."
+            childblock.entries[1].inum = pinum
+            childblock_offset = self._append(childblock)
+
+            new_inode = LFS_Inode()
+            new_inode.len = 4096
+            new_inode.type = LFS_DIRECTORY
+            for i in range(14):
+                new_inode.blockaddr[i] = -1
+            new_inode.blockaddr[0] = childblock_offset
+        else:
+            new_inode = LFS_Inode()
+            new_inode.len = 0
+            new_inode.type = LFS_REGULAR_FILE
+            for i in range(14):
+                new_inode.blockaddr[i] = -1
+
+        new_inode_offset = self._append(new_inode)
+
+        # The parent directory's set of block pointers changed, so its inode
+        # always moves to a new log offset, never overwritten in place.
+        new_pinum_inode = LFS_Inode()
+        new_pinum_inode.len = new_len
+        new_pinum_inode.type = LFS_DIRECTORY
+        for i in range(14):
+            new_pinum_inode.blockaddr[i] = new_blockaddr[i]
+        new_pinum_offset = self._append(new_pinum_inode)
+
+        self.imap[new_inum] = new_inode_offset
+        self.imap[pinum] = new_pinum_offset
+        self._commit_imap([new_inum, pinum])
 
     # Remove a file or directory with a given name in a directory
     def unlink(self, pinum, name):
