@@ -389,4 +389,68 @@ class LFS_Log:
 
     # Remove a file or directory with a given name in a directory
     def unlink(self, pinum, name):
-        raise NotImplementedError()
+        pinum_inode = self._resolve_inode(pinum)
+        if pinum_inode.type != LFS_DIRECTORY:
+            raise LFSError("pinum is not a directory")
+
+        name_bytes = name.encode('utf-8')
+        nblocks = pinum_inode.len // 4096
+        dirblock = LFS_DirBlock()
+
+        found_block_index = -1
+        found_entry_index = -1
+        found_inum = -1
+        for i in range(nblocks):
+            self.f.seek(pinum_inode.blockaddr[i])
+            nread = self.f.readinto(dirblock)
+            if nread != sizeof(LFS_DirBlock):
+                raise LFSError("truncated directory block")
+            for j in range(128):
+                entry = dirblock.entries[j]
+                if entry.inum != -1 and entry.name == name_bytes:
+                    found_block_index = i
+                    found_entry_index = j
+                    found_inum = entry.inum
+                    break
+            if found_block_index != -1:
+                break
+
+        # Idempotency: a name that isn't there succeeds and changes nothing.
+        if found_block_index == -1:
+            return
+
+        # If the child is a directory, it must be empty (only '.' and '..')
+        # before any append happens.
+        child_inode = self._resolve_inode(found_inum)
+        if child_inode.type == LFS_DIRECTORY:
+            child_nblocks = child_inode.len // 4096
+            childblock = LFS_DirBlock()
+            num_entries = 0
+            for i in range(child_nblocks):
+                self.f.seek(child_inode.blockaddr[i])
+                nread = self.f.readinto(childblock)
+                if nread != sizeof(LFS_DirBlock):
+                    raise LFSError("truncated directory block")
+                for entry in childblock.entries:
+                    if entry.inum != -1:
+                        num_entries += 1
+            if num_entries > 2:
+                raise LFSError("directory is not empty")
+
+        # dirblock still holds the block with the matching entry; clear it
+        # and append the modified copy, never overwriting in place.
+        dirblock.entries[found_entry_index].inum = -1
+        dirblock.entries[found_entry_index].name = b""
+        new_block_offset = self._append(dirblock)
+
+        new_pinum_inode = LFS_Inode()
+        new_pinum_inode.type = LFS_DIRECTORY
+        new_pinum_inode.len = pinum_inode.len
+        for i in range(14):
+            new_pinum_inode.blockaddr[i] = pinum_inode.blockaddr[i]
+        new_pinum_inode.blockaddr[found_block_index] = new_block_offset
+        new_pinum_offset = self._append(new_pinum_inode)
+
+        self.imap[pinum] = new_pinum_offset
+        self.imap[found_inum] = -1
+        self._commit_imap([pinum, found_inum])
