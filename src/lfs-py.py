@@ -166,6 +166,21 @@ class LFS_Log:
         except Exception:
             pass
 
+    # Validate inum and return its on-disk inode, raising LFSError if inum
+    # is out of range or its inode map slot is unused (-1).
+    def _resolve_inode(self, inum):
+        if inum < 0 or inum >= 4096:
+            raise LFSError("inode number out of range")
+        offset = self.imap[inum]
+        if offset == -1:
+            raise LFSError("inode not in use")
+        inode = LFS_Inode()
+        self.f.seek(offset)
+        nread = self.f.readinto(inode)
+        if nread != sizeof(LFS_Inode):
+            raise LFSError("truncated inode")
+        return inode
+
     # Lookup a name in a directory given by inode number returning an inode
     def lookup(self, pinum, name):
         # Lookup a name in a parent inode, returning the inode number
@@ -173,7 +188,8 @@ class LFS_Log:
 
     # Stat an inode, returning a tuple of the type and size
     def stat(self, inum):
-        raise NotImplementedError()
+        inode = self._resolve_inode(inum)
+        return (inode.type, inode.len)
 
     # Write to an inode, throwing an exception on failure. Note that buffer is a 
     # bytes object of length 4096, not a string.
