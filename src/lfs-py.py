@@ -237,10 +237,29 @@ class LFS_Log:
         inode = self._resolve_inode(inum)
         return (inode.type, inode.len)
 
-    # Write to an inode, throwing an exception on failure. Note that buffer is a 
+    # Write to an inode, throwing an exception on failure. Note that buffer is a
     # bytes object of length 4096, not a string.
     def write(self, inum, buffer, block):
-        raise NotImplementedError()
+        inode = self._resolve_inode(inum)
+        if inode.type != LFS_REGULAR_FILE:
+            raise LFSError("inum is not a regular file")
+        if block < 0 or block >= 14:
+            raise LFSError("block out of range")
+        if not isinstance(buffer, bytes) or len(buffer) != 4096:
+            raise LFSError("buffer must be a bytes object of length 4096")
+
+        block_offset = self._append(buffer)
+
+        new_inode = LFS_Inode()
+        new_inode.type = LFS_REGULAR_FILE
+        new_inode.len = max(inode.len, (block + 1) * 4096)
+        for i in range(14):
+            new_inode.blockaddr[i] = inode.blockaddr[i]
+        new_inode.blockaddr[block] = block_offset
+        new_inode_offset = self._append(new_inode)
+
+        self.imap[inum] = new_inode_offset
+        self._commit_imap([inum])
 
     # Read from an inode, returning a bytes object of length 4096
     def read(self, inum, block):
