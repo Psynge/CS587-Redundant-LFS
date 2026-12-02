@@ -17,10 +17,6 @@ if (ENABLE_LFS_C_LIBRARY)
             $<TARGET_FILE_DIR:lfs>
         TRIM_FROM_NAME "^test_"
         DEPENDS lfs
-        # Each test case now mirrors itself across the active and backup
-        # logs via pytest's subtests fixture; -v surfaces the per-mirror
-        # SUBPASSED/SUBFAILED lines in verbose ctest output.
-        EXTRA_ARGS "-v"
     )
 else (ENABLE_LFS_C_LIBRARY)
     pytest_discover_tests(
@@ -28,6 +24,5 @@ else (ENABLE_LFS_C_LIBRARY)
         PYTHON_PATH_PREPEND
             ${CMAKE_CURRENT_BINARY_DIR}/../src
         TRIM_FROM_NAME "^test_"
-        EXTRA_ARGS "-v"
     )
 endif (ENABLE_LFS_C_LIBRARY)
