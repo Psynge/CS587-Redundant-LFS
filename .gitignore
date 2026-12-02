@@ -1,6 +1,7 @@
 build
+Testing
 scripts/roster.txt
-active_lfstest.log
-backup_lfstest.log
+lfstest*.log
+*.mirror
 __pycache__
 .venv

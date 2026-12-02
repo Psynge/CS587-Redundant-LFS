@@ -1,127 +1,104 @@
 from lfs import *
-from mirror import for_each_mirror
 import os
 import pytest
 
-# Every test body below runs twice, once per mirror log (active, backup),
-# via for_each_mirror/subtests: same commands against both, so a single test
-# function still verifies that the two logs stay identical.
+def test_unlink_empty_file():
+    # Remove any journal if it already exists
+    try:
+        os.remove("lfstest.log")
+    except FileNotFoundError:
+        pass
 
-def test_unlink_empty_file(subtests):
-    def body(logname):
-        # Remove any journal if it already exists
-        try:
-            os.remove(logname)
-        except FileNotFoundError:
-            pass
+    # Use LFS_Log to create a new journal
+    l = LFS_Log("lfstest.log")
 
-        # Use LFS_Log to create a new journal
-        l = LFS_Log(logname)
+    # Create an empty regular file in the root directory
+    l.creat(0, LFS_REGULAR_FILE, "empty.txt")
 
-        # Create an empty regular file in the root directory
-        l.creat(0, LFS_REGULAR_FILE, "empty.txt")
+    # Make sure we can look it up
+    fnum = l.lookup(0, "empty.txt")
+    assert fnum > 0
+ 
+    # Now unlink the file in the root directory
+    l.unlink(0, "empty.txt")
 
-        # Make sure we can look it up
-        fnum = l.lookup(0, "empty.txt")
-        assert fnum > 0
+    # Make sure we can no longer look it up
+    with pytest.raises(LFSError):
+        l.lookup(0, "empty.txt")
 
-        # Now unlink the file in the root directory
-        l.unlink(0, "empty.txt")
+    # release the log object 
+    l = None
 
-        # Make sure we can no longer look it up
-        with pytest.raises(LFSError):
-            l.lookup(0, "empty.txt")
+def test_unlink_empty_directory():
+    l = LFS_Log("lfstest.log")
 
-        # release the log object
-        l = None
+    # Create an empty directory in the root directory
+    l.creat(0, LFS_DIRECTORY, "emptydir")
 
-    for_each_mirror(subtests, body)
+    # Make sure we can look it up
+    fnum = l.lookup(0, "emptydir")
+    assert fnum > 0
+ 
+    # Now unlink the directory in the root directory
+    l.unlink(0, "emptydir")
 
-def test_unlink_empty_directory(subtests):
-    def body(logname):
-        l = LFS_Log(logname)
+    # Make sure we cannot look it up
+    with pytest.raises(LFSError):
+        l.lookup(0, "emptydir")
 
-        # Create an empty directory in the root directory
-        l.creat(0, LFS_DIRECTORY, "emptydir")
+    # release the log object 
+    l = None
 
-        # Make sure we can look it up
-        fnum = l.lookup(0, "emptydir")
-        assert fnum > 0
+def test_unlink_nonempty_directory():
+    l = LFS_Log("lfstest.log")
 
-        # Now unlink the directory in the root directory
+    # Create an empty directory in the root directory
+    l.creat(0, LFS_DIRECTORY, "emptydir")
+
+    # Make sure we can look it up
+    fnum = l.lookup(0, "emptydir")
+    assert fnum > 0
+ 
+    # Now make a file in the empty directory
+    l.creat(fnum, LFS_REGULAR_FILE, "empty.txt")
+
+    # Now try to unlink the directory in the root directory. This must fail.
+    with pytest.raises(LFSError):
         l.unlink(0, "emptydir")
 
-        # Make sure we cannot look it up
-        with pytest.raises(LFSError):
-            l.lookup(0, "emptydir")
+def test_unlink_nonexistent_file():
+    l = LFS_Log("lfstest.log")
+    l.creat(0, LFS_REGULAR_FILE, "empty.txt")
+    l.unlink(0, "empty.txt")
+    l.unlink(0, "empty.txt") # This should succeed to ensure idempotency
 
-        # release the log object
-        l = None
+def test_unlink_frees_inode():
+    l = LFS_Log("lfstest.log")
 
-    for_each_mirror(subtests, body)
+    # Create a file and remember the inode it was given
+    l.creat(0, LFS_REGULAR_FILE, "transient.txt")
+    fnum = l.lookup(0, "transient.txt")
 
-def test_unlink_nonempty_directory(subtests):
-    def body(logname):
-        l = LFS_Log(logname)
+    l.unlink(0, "transient.txt")
 
-        # Create an empty directory in the root directory
-        l.creat(0, LFS_DIRECTORY, "emptydir")
+    # Unlinking has to free the inode, not just drop the directory entry, so
+    # the inode is no longer in use and stat on it must fail.
+    with pytest.raises(LFSError):
+        l.stat(fnum)
 
-        # Make sure we can look it up
-        fnum = l.lookup(0, "emptydir")
-        assert fnum > 0
+    # release the log object
+    l = None
 
-        # Now make a file in the empty directory
-        l.creat(fnum, LFS_REGULAR_FILE, "empty.txt")
+def test_unlink_frees_inode_on_disk():
+    # Reopening the log must not resurrect the inode freed above, so whatever
+    # the implementation keeps in memory has to have reached the disk.
+    l = LFS_Log("lfstest.log")
 
-        # Now try to unlink the directory in the root directory. This must fail.
-        with pytest.raises(LFSError):
-            l.unlink(0, "emptydir")
+    l.creat(0, LFS_REGULAR_FILE, "transient.txt")
+    fnum = l.lookup(0, "transient.txt")
+    l.unlink(0, "transient.txt")
+    l = None
 
-    for_each_mirror(subtests, body)
-
-def test_unlink_nonexistent_file(subtests):
-    def body(logname):
-        l = LFS_Log(logname)
-        l.creat(0, LFS_REGULAR_FILE, "empty.txt")
-        l.unlink(0, "empty.txt")
-        l.unlink(0, "empty.txt") # This should succeed to ensure idempotency
-
-    for_each_mirror(subtests, body)
-
-def test_unlink_frees_inode(subtests):
-    def body(logname):
-        l = LFS_Log(logname)
-
-        # Create a file and remember the inode it was given
-        l.creat(0, LFS_REGULAR_FILE, "transient.txt")
-        fnum = l.lookup(0, "transient.txt")
-
-        l.unlink(0, "transient.txt")
-
-        # Unlinking has to free the inode, not just drop the directory entry, so
-        # the inode is no longer in use and stat on it must fail.
-        with pytest.raises(LFSError):
-            l.stat(fnum)
-
-        # release the log object
-        l = None
-
-    for_each_mirror(subtests, body)
-
-def test_unlink_frees_inode_on_disk(subtests):
-    def body(logname):
-        # Reopening the log must not resurrect the inode freed above, so whatever
-        # the implementation keeps in memory has to have reached the disk.
-        l = LFS_Log(logname)
-
-        l.creat(0, LFS_REGULAR_FILE, "transient.txt")
-        fnum = l.lookup(0, "transient.txt")
-        l.unlink(0, "transient.txt")
-        l = None
-
-        l = LFS_Log(logname)
-        with pytest.raises(LFSError):
-            l.stat(fnum)
-
-    for_each_mirror(subtests, body)
+    l = LFS_Log("lfstest.log")
+    with pytest.raises(LFSError):
+        l.stat(fnum)

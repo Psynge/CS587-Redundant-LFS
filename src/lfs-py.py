@@ -42,9 +42,31 @@ LFS_DIRECTORY = 0
 class LFSError(Exception):
     pass
 
+# Sentinel distinguishing "backup not given" (derive filename + ".mirror")
+# from an explicit backup=None (disable mirroring, single-file behavior).
+_DEFAULT_BACKUP = object()
+
 class LFS_Log:
-    # Open the log file and define any internal state
-    def __init__(self, filename):
+    # Open the log file and define any internal state. By default a second,
+    # mirrored copy of the log is kept at filename + ".mirror"; pass an
+    # explicit path to use a different one, or backup=None to disable
+    # mirroring and get the original single-file behavior.
+    #
+    # module_size, when nonzero, rounds every appended record up to the next
+    # multiple of module_size, zero-padding the rest of its module; 0 (the
+    # default) keeps the original byte-packed layout. It is a per-session
+    # setting, not stored on disk: module_size=None (the default) reads it
+    # from LFS_MODULE_SIZE instead, defaulting to 0, so unmodified callers
+    # can be run in either mode via the environment. Reopening a log created
+    # in one mode with a different module_size is the caller's mistake to
+    # avoid; nothing here records or checks which mode built the file.
+    def __init__(self, filename, backup=_DEFAULT_BACKUP, module_size=None):
+        if backup is _DEFAULT_BACKUP:
+            backup = filename + ".mirror"
+        self.backup_filename = backup
+        if module_size is None:
+            module_size = int(os.environ.get("LFS_MODULE_SIZE", 0))
+        self.module_size = module_size
         try:
             if os.path.exists(filename):
                 self._load(filename)
@@ -63,14 +85,26 @@ class LFS_Log:
             raise LFSError(str(e))
         self.f = f
 
+        # A stale backup from a prior, since-deleted primary must not survive
+        # into the new log, so it is truncated and rebuilt from scratch along
+        # with the primary.
+        self.fb = None
+        if self.backup_filename is not None:
+            try:
+                self.fb = open(self.backup_filename, "w+b")
+            except OSError as e:
+                raise LFSError(str(e))
+
         # loglen tracks the offset where the next append goes. We seek to it
         # explicitly before every write rather than relying on append mode,
         # since later operations (creat/write/unlink) need random-access
-        # reads interleaved with appends on this same handle.
-        self.loglen = checkpoint_size
+        # reads interleaved with appends on this same handle. In module mode
+        # the checkpoint region itself occupies all of module 0; extend now
+        # so that module is zero-padded even before the checkpoint itself is
+        # written (at the end, once its contents are known).
+        self.loglen = self._module_round(checkpoint_size)
+        self._extend_mirrored(self.loglen)
 
-        f.seek(self.loglen)
-        dirblock_offset = self.loglen
         dirblock = LFS_DirBlock()
         for entry in dirblock.entries:
             entry.inum = -1
@@ -78,37 +112,29 @@ class LFS_Log:
         dirblock.entries[0].inum = 0
         dirblock.entries[1].name = b".."
         dirblock.entries[1].inum = 0
-        f.write(dirblock)
-        self.loglen = f.tell()
+        dirblock_offset = self._append(dirblock)
 
-        f.seek(self.loglen)
-        inode_offset = self.loglen
         inode = LFS_Inode()
         inode.len = 4096
         inode.type = LFS_DIRECTORY
         for i in range(14):
             inode.blockaddr[i] = -1
         inode.blockaddr[0] = dirblock_offset
-        f.write(inode)
-        self.loglen = f.tell()
+        inode_offset = self._append(inode)
 
-        f.seek(self.loglen)
-        imap_piece_offset = self.loglen
         imap_piece = LFS_InodeMapEntry()
         for i in range(16):
             imap_piece[i] = -1
         imap_piece[0] = inode_offset
-        f.write(imap_piece)
-        self.loglen = f.tell()
+        imap_piece_offset = self._append(imap_piece)
 
         checkpoint = LFS_Checkpoint()
         checkpoint.loglen = self.loglen
         for i in range(256):
             checkpoint.imapents[i] = -1
         checkpoint.imapents[0] = imap_piece_offset
-        f.seek(0)
-        f.write(checkpoint)
-        f.flush()
+        self._write_mirrored(0, checkpoint)
+        self._flush_mirrored()
 
         self.checkpoint = checkpoint
         self.imap = [-1] * 4096
@@ -131,6 +157,8 @@ class LFS_Log:
         filesize = os.fstat(f.fileno()).st_size
         if checkpoint.loglen < checkpoint_size or checkpoint.loglen > filesize:
             raise LFSError("invalid loglen in checkpoint")
+        if self.module_size != 0 and checkpoint.loglen % self.module_size != 0:
+            raise LFSError("loglen is not a multiple of module_size")
 
         imap = [-1] * 4096
         piece_size = sizeof(LFS_InodeMapEntry)
@@ -153,27 +181,100 @@ class LFS_Log:
         self.imap = imap
         self.loglen = checkpoint.loglen
 
-    # Flush and close the log file and any other internal state
+        # The primary is valid; if its backup is missing (never created, or
+        # lost since), rebuild it by copying the primary wholesale rather
+        # than trying to detect or repair a partial/corrupt one.
+        self.fb = None
+        if self.backup_filename is not None:
+            try:
+                self.fb = open(self.backup_filename, "w+b")
+                f.seek(0)
+                while True:
+                    chunk = f.read(1 << 20)
+                    if not chunk:
+                        break
+                    self.fb.write(chunk)
+                self.fb.flush()
+            except OSError as e:
+                raise LFSError(str(e))
+
+    # Flush and close the log file(s) and any other internal state
     def __del__(self):
         # Must raise nothing, even if __init__ failed partway through (in
-        # which case self.f may be missing, or present but half-initialized).
-        try:
-            f = getattr(self, 'f', None)
-            if f is not None and not f.closed:
-                f.flush()
-                os.fsync(f.fileno())
-                f.close()
-        except Exception:
-            pass
+        # which case self.f/self.fb may be missing, or present but
+        # half-initialized).
+        for attr in ('f', 'fb'):
+            try:
+                f = getattr(self, attr, None)
+                if f is not None and not f.closed:
+                    f.flush()
+                    os.fsync(f.fileno())
+                    f.close()
+            except Exception:
+                pass
 
-    # Append a ctypes structure to the end of the log and return the offset
-    # it was written at. Does not flush; callers flush once after they've
-    # finished a whole operation (checkpoint write included).
+    # Write struct at offset in the primary, then in the backup (if any), in
+    # that order. A failed write to either file is a failure of the whole
+    # operation.
+    def _write_mirrored(self, offset, struct):
+        try:
+            self.f.seek(offset)
+            self.f.write(struct)
+        except OSError as e:
+            raise LFSError(str(e))
+        if self.fb is not None:
+            try:
+                self.fb.seek(offset)
+                self.fb.write(struct)
+            except OSError as e:
+                raise LFSError(str(e))
+
+    # Round nbytes up to the next multiple of self.module_size, or return it
+    # unchanged when module_size is 0 (the original byte-packed layout).
+    def _module_round(self, nbytes):
+        if self.module_size == 0:
+            return nbytes
+        return ((nbytes + self.module_size - 1) // self.module_size) * self.module_size
+
+    # Grow the primary and backup (if any) to at least size bytes, zero
+    # filling the new region. loglen only ever grows, so this never shrinks
+    # either file. Used to zero-pad the tail of a module that a record's
+    # actual bytes didn't reach.
+    def _extend_mirrored(self, size):
+        try:
+            self.f.truncate(size)
+        except OSError as e:
+            raise LFSError(str(e))
+        if self.fb is not None:
+            try:
+                self.fb.truncate(size)
+            except OSError as e:
+                raise LFSError(str(e))
+
+    def _flush_mirrored(self):
+        try:
+            self.f.flush()
+        except OSError as e:
+            raise LFSError(str(e))
+        if self.fb is not None:
+            try:
+                self.fb.flush()
+            except OSError as e:
+                raise LFSError(str(e))
+
+    # Append a ctypes structure (or a raw bytes buffer, as write() passes)
+    # to the end of the log, primary and backup alike, and return the
+    # offset it was written at. In module mode the record's module is
+    # zero-padded out to the next module boundary. Does not flush; callers
+    # flush once after they've finished a whole operation (checkpoint write
+    # included).
     def _append(self, struct):
         offset = self.loglen
-        self.f.seek(offset)
-        self.f.write(struct)
-        self.loglen = self.f.tell()
+        self._write_mirrored(offset, struct)
+        length = len(struct) if isinstance(struct, (bytes, bytearray)) else sizeof(struct)
+        self.loglen = offset + self._module_round(length)
+        if self.loglen > offset + length:
+            self._extend_mirrored(self.loglen)
         return offset
 
     # Append fresh inode-map pieces covering the given inode numbers (built
@@ -190,9 +291,8 @@ class LFS_Log:
             self.checkpoint.imapents[piece_idx] = piece_offset
 
         self.checkpoint.loglen = self.loglen
-        self.f.seek(0)
-        self.f.write(self.checkpoint)
-        self.f.flush()
+        self._write_mirrored(0, self.checkpoint)
+        self._flush_mirrored()
 
     # Validate inum and return its on-disk inode, raising LFSError if inum
     # is out of range or its inode map slot is unused (-1).
