@@ -17,6 +17,7 @@
 # f.readinto(inode)
 
 import os
+import shutil
 from ctypes import *
 
 class LFS_Checkpoint(Structure):
@@ -46,6 +47,202 @@ class LFSError(Exception):
 # from an explicit backup=None (disable mirroring, single-file behavior).
 _DEFAULT_BACKUP = object()
 
+_MODULE_FILES_SIZE = 4096
+
+# A file-like object, backed by one N.log/N.twin.log pair per 4096-byte
+# module, that presents the same seek/readinto/read/write/flush/truncate
+# surface as a plain flat file so every existing call site in LFS_Log (which
+# only knows the flat-file layout) can run unchanged against the module-files
+# backend. Offsets passed in are plain byte offsets, exactly like Slice B's;
+# this class is the only place that translates them into (module number,
+# offset within module).
+#
+# Module 0 (the checkpoint) has no twin: it's small, rewritten in place every
+# commit, and losing it is handled the same way a torn checkpoint always was.
+# Every other module is written as a primary/twin pair, primary first.
+class _ModuleFileIO:
+    def __init__(self, folder):
+        self.folder = folder
+        self.pos = 0
+        self.served_from_twin = set()
+
+        # Discover how many modules already exist (reopening an existing
+        # image), so loglen starts correct without needing the checkpoint
+        # read first. A fresh folder has nothing yet, so loglen stays 0
+        # until the caller extends it.
+        highest = -1
+        for entry in os.listdir(folder):
+            name, dot, rest = entry.partition(".")
+            if dot and rest in ("log", "twin.log") and name.isdigit():
+                highest = max(highest, int(name))
+        self.loglen = (highest + 1) * _MODULE_FILES_SIZE
+
+    def _paths(self, n):
+        base = os.path.join(self.folder, "{0}.log".format(n))
+        if n == 0:
+            return base, None
+        return base, os.path.join(self.folder, "{0}.twin.log".format(n))
+
+    def inject_failure(self, n, which="primary"):
+        primary, twin = self._paths(n)
+        targets = []
+        if which in ("primary", "both"):
+            targets.append(primary)
+        if which in ("twin", "both") and twin is not None:
+            targets.append(twin)
+        for path in targets:
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+
+    # Read exactly _MODULE_FILES_SIZE bytes for module n, falling back to its
+    # twin if the primary is missing, unreadable, or the wrong size. Raises
+    # LFSError if neither copy is usable.
+    def _read_module(self, n):
+        primary, twin = self._paths(n)
+        try:
+            with open(primary, "rb") as f:
+                data = f.read()
+            if len(data) == _MODULE_FILES_SIZE:
+                return data
+        except OSError:
+            pass
+
+        if twin is not None:
+            try:
+                with open(twin, "rb") as f:
+                    data = f.read()
+                if len(data) == _MODULE_FILES_SIZE:
+                    self.served_from_twin.add(n)
+                    return data
+            except OSError:
+                pass
+
+        raise LFSError("module {0} unreadable in primary and twin".format(n))
+
+    # Write exactly _MODULE_FILES_SIZE bytes of data for module n to its
+    # primary, then its twin (if any).
+    def _write_module(self, n, data):
+        assert len(data) == _MODULE_FILES_SIZE
+        primary, twin = self._paths(n)
+        try:
+            with open(primary, "wb") as f:
+                f.write(data)
+        except OSError as e:
+            raise LFSError(str(e))
+        if twin is not None:
+            try:
+                with open(twin, "wb") as f:
+                    f.write(data)
+            except OSError as e:
+                raise LFSError(str(e))
+
+    def seek(self, offset, whence=0):
+        if whence == 0:
+            self.pos = offset
+        elif whence == 1:
+            self.pos += offset
+        elif whence == 2:
+            self.pos = self.loglen + offset
+        else:
+            raise ValueError("unsupported whence")
+        return self.pos
+
+    def tell(self):
+        return self.pos
+
+    # Extend the log to size bytes. Only used to zero-pad the tail of a
+    # module whose actual bytes a preceding write() didn't reach (write()
+    # itself always zero-fills a module it touches for the first time), so
+    # this must not blindly re-zero a module that write() just populated:
+    # it only creates modules that don't exist on disk yet.
+    def truncate(self, size):
+        old_modules = self.loglen // _MODULE_FILES_SIZE
+        new_modules = size // _MODULE_FILES_SIZE
+        for n in range(old_modules, new_modules):
+            primary, _ = self._paths(n)
+            if not os.path.exists(primary):
+                self._write_module(n, bytes(_MODULE_FILES_SIZE))
+        self.loglen = max(self.loglen, size)
+
+    def flush(self):
+        pass
+
+    # Every module write already opens, writes, and closes its own file, so
+    # there's no held descriptor to fsync or close; these exist only so
+    # LFS_Log.__del__'s generic flush/fsync/close sequence (written for a
+    # plain flat file) doesn't need a module-files special case.
+    @property
+    def closed(self):
+        return False
+
+    def close(self):
+        pass
+
+    def fileno(self):
+        raise OSError("_ModuleFileIO has no file descriptor")
+
+    def read(self, nbytes):
+        data = self._read_range(self.pos, nbytes)
+        self.pos += len(data)
+        return data
+
+    def readinto(self, struct):
+        nbytes = sizeof(struct) if not isinstance(struct, (bytes, bytearray)) else len(struct)
+        data = self._read_range(self.pos, nbytes)
+        memmove(addressof(struct), data, len(data))
+        self.pos += len(data)
+        return len(data)
+
+    def _read_range(self, offset, nbytes):
+        if offset + nbytes > self.loglen:
+            nbytes = max(0, self.loglen - offset)
+        chunks = []
+        remaining = nbytes
+        pos = offset
+        while remaining > 0:
+            n = pos // _MODULE_FILES_SIZE
+            within = pos % _MODULE_FILES_SIZE
+            module_data = self._read_module(n)
+            take = min(remaining, _MODULE_FILES_SIZE - within)
+            chunks.append(module_data[within:within + take])
+            pos += take
+            remaining -= take
+        return b"".join(chunks)
+
+    # Writes may be partial and may cross module boundaries, so each
+    # affected module is read-modify-written in full: read the existing
+    # 4096 bytes (or start from zero, past the current log end), splice in
+    # the new bytes at the right offset, and write the whole module back out
+    # so every N.log/N.twin.log stays exactly 4096 bytes.
+    def write(self, data):
+        buf = bytes(data)
+
+        offset = self.pos
+        pos = offset
+        remaining = buf
+        while remaining:
+            n = pos // _MODULE_FILES_SIZE
+            within = pos % _MODULE_FILES_SIZE
+            take = min(len(remaining), _MODULE_FILES_SIZE - within)
+
+            if n * _MODULE_FILES_SIZE < self.loglen:
+                module_data = bytearray(self._read_module(n))
+            else:
+                module_data = bytearray(_MODULE_FILES_SIZE)
+
+            module_data[within:within + take] = remaining[:take]
+            self._write_module(n, bytes(module_data))
+
+            pos += take
+            remaining = remaining[take:]
+
+        self.pos = offset + len(buf)
+        if self.pos > self.loglen:
+            self.loglen = self.pos
+        return len(buf)
+
 class LFS_Log:
     # Open the log file and define any internal state. By default a second,
     # mirrored copy of the log is kept at filename + ".mirror"; pass an
@@ -60,13 +257,26 @@ class LFS_Log:
     # can be run in either mode via the environment. Reopening a log created
     # in one mode with a different module_size is the caller's mistake to
     # avoid; nothing here records or checks which mode built the file.
-    def __init__(self, filename, backup=_DEFAULT_BACKUP, module_size=None):
+    def __init__(self, filename, backup=_DEFAULT_BACKUP, module_size=None,
+                 module_files=False):
+        if not module_files and os.environ.get("LFS_MODULE_FILES") == "1":
+            module_files = True
+        self.module_files = module_files
+
+        if self.module_files:
+            # The twin pairing lives inside the module-files backend itself
+            # (one twin per module), so the whole-file .mirror mechanism is
+            # not used in this mode.
+            backup = None
+            module_size = _MODULE_FILES_SIZE
+
         if backup is _DEFAULT_BACKUP:
             backup = filename + ".mirror"
         self.backup_filename = backup
         if module_size is None:
             module_size = int(os.environ.get("LFS_MODULE_SIZE", 0))
         self.module_size = module_size
+        self.modules_folder = filename + ".modules"
         try:
             if os.path.exists(filename):
                 self._load(filename)
@@ -77,23 +287,44 @@ class LFS_Log:
         except Exception as e:
             raise LFSError(str(e))
 
+    # Delete the module-files folder (if present) and recreate it empty,
+    # then drop a tiny marker file at filename so unmodified tests that only
+    # know to remove that one path (not the folder) still see a fresh image
+    # on their next os.path.exists() check.
+    def _reset_modules_folder(self, filename):
+        shutil.rmtree(self.modules_folder, ignore_errors=True)
+        os.makedirs(self.modules_folder)
+        with open(filename, "wb") as f:
+            f.write(b"LFS module-files marker; real data is in the folder.\n")
+
+    def inject_failure(self, n, which="primary"):
+        if not self.module_files:
+            raise LFSError("inject_failure requires module_files mode")
+        self.f.inject_failure(n, which)
+
     def _create(self, filename):
         checkpoint_size = sizeof(LFS_Checkpoint)
-        try:
-            f = open(filename, "w+b")
-        except OSError as e:
-            raise LFSError(str(e))
-        self.f = f
 
-        # A stale backup from a prior, since-deleted primary must not survive
-        # into the new log, so it is truncated and rebuilt from scratch along
-        # with the primary.
-        self.fb = None
-        if self.backup_filename is not None:
+        if self.module_files:
+            self._reset_modules_folder(filename)
+            self.f = _ModuleFileIO(self.modules_folder)
+            self.fb = None
+        else:
             try:
-                self.fb = open(self.backup_filename, "w+b")
+                f = open(filename, "w+b")
             except OSError as e:
                 raise LFSError(str(e))
+            self.f = f
+
+            # A stale backup from a prior, since-deleted primary must not
+            # survive into the new log, so it is truncated and rebuilt from
+            # scratch along with the primary.
+            self.fb = None
+            if self.backup_filename is not None:
+                try:
+                    self.fb = open(self.backup_filename, "w+b")
+                except OSError as e:
+                    raise LFSError(str(e))
 
         # loglen tracks the offset where the next append goes. We seek to it
         # explicitly before every write rather than relying on append mode,
@@ -142,10 +373,17 @@ class LFS_Log:
 
     def _load(self, filename):
         checkpoint_size = sizeof(LFS_Checkpoint)
-        try:
-            f = open(filename, "r+b")
-        except OSError as e:
-            raise LFSError(str(e))
+
+        if self.module_files:
+            if not os.path.isdir(self.modules_folder):
+                raise LFSError("module-files folder missing: " +
+                                self.modules_folder)
+            f = _ModuleFileIO(self.modules_folder)
+        else:
+            try:
+                f = open(filename, "r+b")
+            except OSError as e:
+                raise LFSError(str(e))
         self.f = f
 
         checkpoint = LFS_Checkpoint()
@@ -154,7 +392,10 @@ class LFS_Log:
         if nread != checkpoint_size:
             raise LFSError("truncated checkpoint region")
 
-        filesize = os.fstat(f.fileno()).st_size
+        if self.module_files:
+            filesize = f.loglen
+        else:
+            filesize = os.fstat(f.fileno()).st_size
         if checkpoint.loglen < checkpoint_size or checkpoint.loglen > filesize:
             raise LFSError("invalid loglen in checkpoint")
         if self.module_size != 0 and checkpoint.loglen % self.module_size != 0:
@@ -208,7 +449,10 @@ class LFS_Log:
                 f = getattr(self, attr, None)
                 if f is not None and not f.closed:
                     f.flush()
-                    os.fsync(f.fileno())
+                    try:
+                        os.fsync(f.fileno())
+                    except OSError:
+                        pass
                     f.close()
             except Exception:
                 pass

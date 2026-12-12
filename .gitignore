@@ -3,5 +3,7 @@ Testing
 scripts/roster.txt
 lfstest*.log
 *.mirror
+*.log.modules
 __pycache__
 .venv
+.venv_test
