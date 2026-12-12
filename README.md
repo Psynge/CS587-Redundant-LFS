@@ -284,6 +284,112 @@ reached the disk, and it means a bug that corrupts the log costs you the
 later cases in that file too. Run the whole file rather than the single case
 you are working on.
 
+## Manual trace CLI
+
+`manualRedundant_LFS` (repo root) drives the module-files backend one
+command at a time, tracing every module access and printing a stats block
+after each command. It always runs with `module_files=True`; pass
+`--repair none|eager|deferred` (default `none`) to select the self-repair
+mode. Each invocation is its own process; the image name you created with
+`-i` is remembered between runs in `.lfs_trace_current` (gitignored).
+
+Commands: `-i IMAGE` (create and select an image), `-d` (close the current
+image), `-l PATH` (lookup), `-s PATH` (stat), `-c PATH` (creat), `-u PATH`
+(unlink), `-r PATH OFF LEN` (read and print bytes), `-w PATH OFF TEXT`
+(write TEXT), `-m N [primary|twin|both]` (inject a failure on module N,
+default `primary`). Paths are root-relative, e.g. `/notes.txt`.
+
+Example session: create an image, write and read a file, inject a primary
+failure, then read again with eager repair on:
+
+```
+$ ./manualRedundant_LFS -i trace_demo.log
+write CP M0 primary ok
+write DIR M1 primary ok
+write DIR M1 twin ok
+write INODE M2 primary ok
+write INODE M2 twin ok
+write IM M3 primary ok
+write IM M3 twin ok
+read CP M0 primary ok
+write CP M0 primary ok
+--- stats ---
+wall time:        0.001334s
+modules read:     primary=1 twin=0
+modules written:  primary=5 twin=3
+bytes read:       4096
+bytes written:    32768
+twin fallbacks:   0
+repairs done:     0
+log end offset:   before=0 after=16384
+modules in image: 4 total, 0 missing primary, 0 missing twin
+
+$ ./manualRedundant_LFS -c /notes.txt
+creat: 'notes.txt' type 1 in dir inode 0
+read INODE M2 primary ok
+read DIR M1 primary ok
+read DIR M1 primary ok
+write DIR M4 primary ok
+write DIR M4 twin ok
+write INODE M5 primary ok
+write INODE M5 twin ok
+write INODE M6 primary ok
+write INODE M6 twin ok
+write IM M7 primary ok
+write IM M7 twin ok
+read CP M0 primary ok
+write CP M0 primary ok
+result: created
+--- stats ---
+...
+log end offset:   before=16384 after=32768
+modules in image: 8 total, 0 missing primary, 0 missing twin
+
+$ ./manualRedundant_LFS -w /notes.txt 0 "hello world"
+lookup: 'notes.txt' in dir inode 0
+stat: inode 1
+write: inode 1 block 0
+write DATA M8 primary ok
+write DATA M8 twin ok
+write INODE M9 primary ok
+write INODE M9 twin ok
+write IM M10 primary ok
+write IM M10 twin ok
+read CP M0 primary ok
+write CP M0 primary ok
+result: wrote 11 bytes
+--- stats ---
+...
+
+$ ./manualRedundant_LFS -r /notes.txt 0 11
+lookup: 'notes.txt' in dir inode 0
+read: inode 1 block 0
+read DATA M8 primary ok
+result: bytes=b'hello world'
+--- stats ---
+...
+
+$ ./manualRedundant_LFS -m 8 primary
+result: injected failure on module 8 (primary)
+--- stats ---
+...
+modules in image: 11 total, 1 missing primary, 0 missing twin
+
+$ ./manualRedundant_LFS --repair eager -r /notes.txt 0 11
+lookup: 'notes.txt' in dir inode 0
+read: inode 1 block 0
+read DATA M8 twin (primary missing) -> repaired
+result: bytes=b'hello world'
+--- stats ---
+...
+twin fallbacks:   1
+repairs done:     1
+modules in image: 11 total, 0 missing primary, 0 missing twin
+
+$ ./manualRedundant_LFS -d
+image 'trace_demo.log' cleared
+```
+
 ## Relevant Chapters
 
 Read this:

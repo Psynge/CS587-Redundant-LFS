@@ -61,13 +61,20 @@ _MODULE_FILES_SIZE = 4096
 # commit, and losing it is handled the same way a torn checkpoint always was.
 # Every other module is written as a primary/twin pair, primary first.
 class _ModuleFileIO:
-    def __init__(self, folder, repair="none"):
+    def __init__(self, folder, repair="none", trace=None):
         self.folder = folder
         self.pos = 0
         self.served_from_twin = set()
         self.repair = repair
         self.pending_repairs = set()
         self.repairs_done = 0
+        # Optional callable(line: str) for a human-readable trace of every
+        # module access; None (the default) costs nothing beyond the attr
+        # lookup and an `if`. LFS_Log sets self.label to a region name (CP,
+        # IM, INODE, DIR, DATA) before each call so lines read "read DATA
+        # M5 primary ok" rather than needing the caller threaded through.
+        self.trace = trace
+        self.label = "DATA"
 
         # Discover how many modules already exist (reopening an existing
         # image), so loglen starts correct without needing the checkpoint
@@ -124,15 +131,23 @@ class _ModuleFileIO:
         except OSError as e:
             raise LFSError(str(e))
 
+    def _emit(self, line):
+        if self.trace is not None:
+            self.trace(line)
+
     # Act on a copy found missing/wrong-size, per self.repair: "eager"
     # rewrites it immediately from the good bytes; "deferred" just records
     # the module number for LFS_Log to flush later; "none" does nothing.
+    # Returns the outcome word used in the trace line.
     def _handle_bad_copy(self, n, which, good_data):
         if self.repair == "eager":
             self._write_copy(n, which, good_data)
             self.repairs_done += 1
+            return "repaired"
         elif self.repair == "deferred":
             self.pending_repairs.add(n)
+            return "queued"
+        return "not repaired"
 
     # Read exactly _MODULE_FILES_SIZE bytes for module n, falling back to its
     # twin if the primary is missing, unreadable, or the wrong size. Raises
@@ -145,16 +160,24 @@ class _ModuleFileIO:
         data = self._try_read(primary)
         if data is not None:
             if twin is not None and not self._twin_size_ok(twin):
-                self._handle_bad_copy(n, "twin", data)
+                outcome = self._handle_bad_copy(n, "twin", data)
+                self._emit("read {0} M{1} primary ok (twin missing) -> {2}"
+                           .format(self.label, n, outcome))
+            else:
+                self._emit("read {0} M{1} primary ok".format(self.label, n))
             return data
 
         if twin is not None:
             data = self._try_read(twin)
             if data is not None:
                 self.served_from_twin.add(n)
-                self._handle_bad_copy(n, "primary", data)
+                outcome = self._handle_bad_copy(n, "primary", data)
+                self._emit("read {0} M{1} twin (primary missing) -> {2}"
+                           .format(self.label, n, outcome))
                 return data
 
+        self._emit("read {0} M{1} FAILED (primary and twin unreadable)"
+                   .format(self.label, n))
         raise LFSError("module {0} unreadable in primary and twin".format(n))
 
     # Rewrite every module in the pending set from whichever copy is
@@ -170,9 +193,11 @@ class _ModuleFileIO:
             if primary_data is not None and twin_data is None and twin is not None:
                 self._write_copy(n, "twin", primary_data)
                 self.repairs_done += 1
+                self._emit("repair M{0} twin <- primary".format(n))
             elif twin_data is not None and primary_data is None:
                 self._write_copy(n, "primary", twin_data)
                 self.repairs_done += 1
+                self._emit("repair M{0} primary <- twin".format(n))
 
     # Write exactly _MODULE_FILES_SIZE bytes of data for module n to its
     # primary, then its twin (if any).
@@ -184,12 +209,14 @@ class _ModuleFileIO:
                 f.write(data)
         except OSError as e:
             raise LFSError(str(e))
+        self._emit("write {0} M{1} primary ok".format(self.label, n))
         if twin is not None:
             try:
                 with open(twin, "wb") as f:
                     f.write(data)
             except OSError as e:
                 raise LFSError(str(e))
+            self._emit("write {0} M{1} twin ok".format(self.label, n))
 
     def seek(self, offset, whence=0):
         if whence == 0:
@@ -311,10 +338,15 @@ class LFS_Log:
     # in one mode with a different module_size is the caller's mistake to
     # avoid; nothing here records or checks which mode built the file.
     def __init__(self, filename, backup=_DEFAULT_BACKUP, module_size=None,
-                 module_files=False, repair=None):
+                 module_files=False, repair=None, trace=None):
         if not module_files and os.environ.get("LFS_MODULE_FILES") == "1":
             module_files = True
         self.module_files = module_files
+        # Optional callable(line: str), forwarded to _ModuleFileIO for
+        # per-module-access lines; LFS_Log itself also calls it with one
+        # high-level line per public method. None (the default) disables
+        # tracing entirely and changes no behavior.
+        self.trace = trace
 
         if repair is None:
             repair = os.environ.get("LFS_REPAIR", "none")
@@ -375,12 +407,25 @@ class LFS_Log:
         if self.module_files and self.repair == "deferred":
             self.f.run_pending_repairs()
 
+    # Set the region label _ModuleFileIO attaches to its next trace lines
+    # (CP, IM, INODE, DIR, DATA). A no-op outside module_files mode.
+    def _set_label(self, label):
+        if self.module_files:
+            self.f.label = label
+
+    # Emit one high-level trace line for the step about to run. A no-op
+    # when no trace callback was given.
+    def _trace_step(self, line):
+        if self.trace is not None:
+            self.trace(line)
+
     def _create(self, filename):
         checkpoint_size = sizeof(LFS_Checkpoint)
 
         if self.module_files:
             self._reset_modules_folder(filename)
-            self.f = _ModuleFileIO(self.modules_folder, repair=self.repair)
+            self.f = _ModuleFileIO(self.modules_folder, repair=self.repair,
+                                    trace=self.trace)
             self.fb = None
         else:
             try:
@@ -407,8 +452,10 @@ class LFS_Log:
         # so that module is zero-padded even before the checkpoint itself is
         # written (at the end, once its contents are known).
         self.loglen = self._module_round(checkpoint_size)
+        self._set_label("CP")
         self._extend_mirrored(self.loglen)
 
+        self._set_label("DIR")
         dirblock = LFS_DirBlock()
         for entry in dirblock.entries:
             entry.inum = -1
@@ -418,6 +465,7 @@ class LFS_Log:
         dirblock.entries[1].inum = 0
         dirblock_offset = self._append(dirblock)
 
+        self._set_label("INODE")
         inode = LFS_Inode()
         inode.len = 4096
         inode.type = LFS_DIRECTORY
@@ -426,12 +474,14 @@ class LFS_Log:
         inode.blockaddr[0] = dirblock_offset
         inode_offset = self._append(inode)
 
+        self._set_label("IM")
         imap_piece = LFS_InodeMapEntry()
         for i in range(16):
             imap_piece[i] = -1
         imap_piece[0] = inode_offset
         imap_piece_offset = self._append(imap_piece)
 
+        self._set_label("CP")
         checkpoint = LFS_Checkpoint()
         checkpoint.loglen = self.loglen
         for i in range(256):
@@ -451,13 +501,15 @@ class LFS_Log:
             if not os.path.isdir(self.modules_folder):
                 raise LFSError("module-files folder missing: " +
                                 self.modules_folder)
-            f = _ModuleFileIO(self.modules_folder, repair=self.repair)
+            f = _ModuleFileIO(self.modules_folder, repair=self.repair,
+                              trace=self.trace)
         else:
             try:
                 f = open(filename, "r+b")
             except OSError as e:
                 raise LFSError(str(e))
         self.f = f
+        self._set_label("CP")
 
         checkpoint = LFS_Checkpoint()
         f.seek(0)
@@ -476,6 +528,7 @@ class LFS_Log:
 
         imap = [-1] * 4096
         piece_size = sizeof(LFS_InodeMapEntry)
+        self._set_label("IM")
         for i in range(256):
             piece_offset = checkpoint.imapents[i]
             if piece_offset == -1:
@@ -598,6 +651,7 @@ class LFS_Log:
     # from the current in-memory self.imap), update the checkpoint to point
     # at them and to the new log end, and flush everything to disk.
     def _commit_imap(self, changed_inums):
+        self._set_label("IM")
         piece_indices = sorted(set(inum // 16 for inum in changed_inums))
         for piece_idx in piece_indices:
             piece = LFS_InodeMapEntry()
@@ -608,6 +662,7 @@ class LFS_Log:
             self.checkpoint.imapents[piece_idx] = piece_offset
 
         self.checkpoint.loglen = self.loglen
+        self._set_label("CP")
         self._write_mirrored(0, self.checkpoint)
         self._flush_mirrored()
 
@@ -619,6 +674,7 @@ class LFS_Log:
         offset = self.imap[inum]
         if offset == -1:
             raise LFSError("inode not in use")
+        self._set_label("INODE")
         inode = LFS_Inode()
         self.f.seek(offset)
         nread = self.f.readinto(inode)
@@ -629,6 +685,7 @@ class LFS_Log:
     # Lookup a name in a directory given by inode number returning an inode
     def lookup(self, pinum, name):
         try:
+            self._trace_step("lookup: '{0}' in dir inode {1}".format(name, pinum))
             inode = self._resolve_inode(pinum)
             if inode.type != LFS_DIRECTORY:
                 raise LFSError("pinum is not a directory")
@@ -636,6 +693,7 @@ class LFS_Log:
             name_bytes = name.encode('utf-8')
             nblocks = inode.len // 4096
             dirblock = LFS_DirBlock()
+            self._set_label("DIR")
             for i in range(nblocks):
                 block_offset = inode.blockaddr[i]
                 self.f.seek(block_offset)
@@ -655,6 +713,7 @@ class LFS_Log:
     # Stat an inode, returning a tuple of the type and size
     def stat(self, inum):
         try:
+            self._trace_step("stat: inode {0}".format(inum))
             inode = self._resolve_inode(inum)
             return (inode.type, inode.len)
         finally:
@@ -664,6 +723,7 @@ class LFS_Log:
     # bytes object of length 4096, not a string.
     def write(self, inum, buffer, block):
         try:
+            self._trace_step("write: inode {0} block {1}".format(inum, block))
             inode = self._resolve_inode(inum)
             if inode.type != LFS_REGULAR_FILE:
                 raise LFSError("inum is not a regular file")
@@ -672,8 +732,10 @@ class LFS_Log:
             if not isinstance(buffer, bytes) or len(buffer) != 4096:
                 raise LFSError("buffer must be a bytes object of length 4096")
 
+            self._set_label("DATA")
             block_offset = self._append(buffer)
 
+            self._set_label("INODE")
             new_inode = LFS_Inode()
             new_inode.type = LFS_REGULAR_FILE
             new_inode.len = max(inode.len, (block + 1) * 4096)
@@ -690,6 +752,7 @@ class LFS_Log:
     # Read from an inode, returning a bytes object of length 4096
     def read(self, inum, block):
         try:
+            self._trace_step("read: inode {0} block {1}".format(inum, block))
             inode = self._resolve_inode(inum)
             if block < 0 or block >= 14:
                 raise LFSError("block out of range")
@@ -701,6 +764,7 @@ class LFS_Log:
             if block_offset == -1:
                 return bytes(4096)
 
+            self._set_label("DATA")
             self.f.seek(block_offset)
             data = self.f.read(4096)
             if len(data) != 4096:
@@ -712,6 +776,8 @@ class LFS_Log:
     # Create a file or directory with a given name in a directory
     def creat(self, pinum, type, name):
         try:
+            self._trace_step("creat: '{0}' type {1} in dir inode {2}"
+                             .format(name, type, pinum))
             pinum_inode = self._resolve_inode(pinum)
             if pinum_inode.type != LFS_DIRECTORY:
                 raise LFSError("pinum is not a directory")
@@ -722,6 +788,7 @@ class LFS_Log:
 
             nblocks = pinum_inode.len // 4096
             dirblock = LFS_DirBlock()
+            self._set_label("DIR")
 
             # Idempotency: an existing entry of this name succeeds and
             # changes nothing, whatever type was asked for.
@@ -803,6 +870,7 @@ class LFS_Log:
                 for i in range(14):
                     new_inode.blockaddr[i] = -1
 
+            self._set_label("INODE")
             new_inode_offset = self._append(new_inode)
 
             # The parent directory's set of block pointers changed, so its
@@ -824,6 +892,7 @@ class LFS_Log:
     # Remove a file or directory with a given name in a directory
     def unlink(self, pinum, name):
         try:
+            self._trace_step("unlink: '{0}' in dir inode {1}".format(name, pinum))
             pinum_inode = self._resolve_inode(pinum)
             if pinum_inode.type != LFS_DIRECTORY:
                 raise LFSError("pinum is not a directory")
@@ -831,6 +900,7 @@ class LFS_Log:
             name_bytes = name.encode('utf-8')
             nblocks = pinum_inode.len // 4096
             dirblock = LFS_DirBlock()
+            self._set_label("DIR")
 
             found_block_index = -1
             found_entry_index = -1
@@ -859,6 +929,7 @@ class LFS_Log:
             # '..') before any append happens.
             child_inode = self._resolve_inode(found_inum)
             if child_inode.type == LFS_DIRECTORY:
+                self._set_label("DIR")
                 child_nblocks = child_inode.len // 4096
                 childblock = LFS_DirBlock()
                 num_entries = 0
@@ -875,10 +946,12 @@ class LFS_Log:
 
             # dirblock still holds the block with the matching entry; clear
             # it and append the modified copy, never overwriting in place.
+            self._set_label("DIR")
             dirblock.entries[found_entry_index].inum = -1
             dirblock.entries[found_entry_index].name = b""
             new_block_offset = self._append(dirblock)
 
+            self._set_label("INODE")
             new_pinum_inode = LFS_Inode()
             new_pinum_inode.type = LFS_DIRECTORY
             new_pinum_inode.len = pinum_inode.len

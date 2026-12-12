@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Thin wrapper around scripts/lfs_trace.py so it can be run from anywhere
+# in the repo without remembering the PYTHONPATH incantation.
+set -euo pipefail
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PYTHONPATH="${repo_root}/build/src:${PYTHONPATH:-}"
+exec python3 "${repo_root}/scripts/lfs_trace.py" "$@"

@@ -7,3 +7,4 @@ lfstest*.log
 __pycache__
 .venv
 .venv_test
+.lfs_trace_current
