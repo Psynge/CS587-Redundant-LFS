@@ -1,0 +1,7 @@
+mode,failure,read_median_s,total_median_s
+none,none,0.000033,0.000033
+none,primary_deleted,0.000044,0.000044
+eager,none,0.000033,0.000033
+eager,primary_deleted,0.000077,0.000077
+deferred,none,0.000034,0.000034
+deferred,primary_deleted,0.000092,0.000093
