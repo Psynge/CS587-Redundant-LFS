@@ -162,6 +162,10 @@ def _run_command(args):
             pinum, name = _resolve_path(l, args.creat)
             l.creat(pinum, LFS_REGULAR_FILE, name)
             result = "created"
+        elif args.mkdir is not None:
+            pinum, name = _resolve_path(l, args.mkdir)
+            l.creat(pinum, LFS_DIRECTORY, name)
+            result = "created"
         elif args.unlink is not None:
             pinum, name = _resolve_path(l, args.unlink)
             l.unlink(pinum, name)
@@ -244,6 +248,7 @@ def main():
     group.add_argument("-l", dest="lookup", metavar="PATH")
     group.add_argument("-s", dest="stat", metavar="PATH")
     group.add_argument("-c", dest="creat", metavar="PATH")
+    group.add_argument("-k", dest="mkdir", metavar="PATH", help="mkdir")
     group.add_argument("-u", dest="unlink", metavar="PATH")
     group.add_argument("-r", dest="read", nargs=3, metavar=("PATH", "OFF", "LEN"))
     group.add_argument("-w", dest="write", nargs=3, metavar=("PATH", "OFF", "TEXT"))

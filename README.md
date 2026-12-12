@@ -294,10 +294,11 @@ mode. Each invocation is its own process; the image name you created with
 `-i` is remembered between runs in `.lfs_trace_current` (gitignored).
 
 Commands: `-i IMAGE` (create and select an image), `-d` (close the current
-image), `-l PATH` (lookup), `-s PATH` (stat), `-c PATH` (creat), `-u PATH`
-(unlink), `-r PATH OFF LEN` (read and print bytes), `-w PATH OFF TEXT`
-(write TEXT), `-m N [primary|twin|both]` (inject a failure on module N,
-default `primary`). Paths are root-relative, e.g. `/notes.txt`.
+image), `-l PATH` (lookup), `-s PATH` (stat), `-c PATH` (creat), `-k PATH`
+(mkdir), `-u PATH` (unlink), `-r PATH OFF LEN` (read and print bytes),
+`-w PATH OFF TEXT` (write TEXT), `-m N [primary|twin|both]` (inject a
+failure on module N, default `primary`). Paths are root-relative, e.g.
+`/notes.txt`.
 
 Example session: create an image, write and read a file, inject a primary
 failure, then read again with eager repair on:

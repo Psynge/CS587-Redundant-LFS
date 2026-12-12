@@ -70,3 +70,30 @@ def test_trace_cli_sequence_produces_trace_and_stats():
         assert "cleared" in out
     finally:
         _cleanup()
+
+
+def test_trace_cli_mkdir():
+    _cleanup()
+    try:
+        _run("-i", IMAGE)
+
+        out = _run("-k", "/sub")
+        assert "creat:" in out
+        assert "result: created" in out
+        assert "--- stats ---" in out
+
+        out = _run("-s", "/sub")
+        assert "stat:" in out
+        assert "result: type=dir" in out
+
+        out = _run("-c", "/sub/inner.txt")
+        assert "result: created" in out
+
+        out = _run("-l", "/sub/inner.txt")
+        assert "lookup:" in out
+        assert "result: inum=" in out
+
+        out = _run("-d")
+        assert "cleared" in out
+    finally:
+        _cleanup()
