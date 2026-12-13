@@ -16,9 +16,15 @@ access.
 ### Build
 
 Building needs `pytest` and `pytest-cmake` so CMake's `find_package(Pytest
-REQUIRED)` can find them; the repo's own virtualenv at `.venv` already has
-both, but CMake does not look there unless you point `CMAKE_PREFIX_PATH`
-at it:
+REQUIRED)` can find them. `.venv` is gitignored, so a fresh clone has none
+yet; create it and install both first:
+
+```
+python3 -m venv .venv
+.venv/bin/pip install pytest pytest-cmake
+```
+
+CMake does not look in `.venv` unless you point `CMAKE_PREFIX_PATH` at it:
 
 ```
 cmake -S . -B build -DENABLE_LFS_C_LIBRARY=OFF -DCMAKE_PREFIX_PATH="$PWD/.venv"
@@ -26,17 +32,17 @@ cmake --build build
 ```
 
 Without `CMAKE_PREFIX_PATH` set this way, configure fails with "Could not
-find a package configuration file provided by Pytest" even though the repo
-has everything it needs, because it's looking at the system `cmake`/
-`python3`, not the venv. This generates `build/src/lfs.py` from
-`src/lfs-py.py` (see "Building and testing infrastructure" below for the
-C-library alternative) and the pytest-discovered CTest suite under
-`build/test`.
+find a package configuration file provided by Pytest" even after
+installing `pytest`/`pytest-cmake` into `.venv`, because it's looking at
+the system `cmake`/`python3`, not the venv. This generates
+`build/src/lfs.py` from `src/lfs-py.py` (see "Building and testing
+infrastructure" below for the C-library alternative) and the
+pytest-discovered CTest suite under `build/test`.
 
 ### Run the tests
 
-The project test suite lives in `test/` and uses pytest, via the project's
-own virtualenv at `.venv`:
+The project test suite lives in `test/` and uses pytest, via the `.venv`
+created above:
 
 ```
 cd build
