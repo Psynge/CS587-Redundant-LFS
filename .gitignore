@@ -8,3 +8,5 @@ __pycache__
 .venv
 .venv_test
 .lfs_trace_current
+baseline
+*.swp
