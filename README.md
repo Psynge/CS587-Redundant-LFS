@@ -1,5 +1,96 @@
 # LFS Programming Assignment
 
+## Redundant LFS final project
+
+This repo is a log-structured file system (LFS) implemented in Python
+(`src/lfs-py.py`), extended for a final project on redundancy and
+self-repair: every log record can be mirrored to a backup copy
+(`LFS_Log(backup=...)`), the log can be laid out in fixed-size modules
+(`LFS_MODULE_SIZE` / `module_size=`), each module can be stored as a
+primary/twin file pair (`module_files=True`), and a damaged copy can be
+detected and repaired automatically (`repair="none"|"eager"|"deferred"`,
+or `LFS_REPAIR`). `manualRedundant_LFS` (see "Manual trace CLI" below)
+drives the module-files backend interactively and traces every module
+access.
+
+### Build
+
+Building needs `pytest` and `pytest-cmake` so CMake's `find_package(Pytest
+REQUIRED)` can find them; the repo's own virtualenv at `.venv` already has
+both, but CMake does not look there unless you point `CMAKE_PREFIX_PATH`
+at it:
+
+```
+cmake -S . -B build -DENABLE_LFS_C_LIBRARY=OFF -DCMAKE_PREFIX_PATH="$PWD/.venv"
+cmake --build build
+```
+
+Without `CMAKE_PREFIX_PATH` set this way, configure fails with "Could not
+find a package configuration file provided by Pytest" even though the repo
+has everything it needs, because it's looking at the system `cmake`/
+`python3`, not the venv. This generates `build/src/lfs.py` from
+`src/lfs-py.py` (see "Building and testing infrastructure" below for the
+C-library alternative) and the pytest-discovered CTest suite under
+`build/test`.
+
+### Run the tests
+
+The project test suite lives in `test/` and uses pytest, via the project's
+own virtualenv at `.venv`:
+
+```
+cd build
+PYTHONPATH=$PWD/src ../.venv/bin/python3 -m pytest -q ../test
+```
+
+(or `ctest` from `build/` once configured, which runs the same cases
+through CTest). Expect 45 passed in a few seconds.
+
+### Rerun the final-report experiments
+
+Both experiment scripts are plain Python 3 standard library — no extra
+packages beyond what building/testing already needs — and are meant to be
+run from the repo root.
+
+**`test/rlfs_experiments.py`** compares plain LFS (Project 2 baseline,
+`lfs-py.py` at commit `b5e3457`) against this repo's Redundant LFS
+(`main`) across configurations: no redundancy, byte-packed vs 4096-byte
+modules, and the module-files backend under each repair mode. It needs
+the baseline's `lfs.py` checked out separately, since the current
+`src/lfs-py.py` has since changed:
+
+```
+mkdir -p baseline
+git show b5e3457:src/lfs-py.py > baseline/lfs.py
+python3 test/rlfs_experiments.py --baseline baseline/ --rlfs build/src/ --out results/
+```
+
+Writes `results/workload_raw.csv` (time, disk footprint, peak heap for a
+mixed 100-file/20-directory workload, 20 trials per configuration),
+`results/failure_raw.csv` (read latency with 0/1/2/4/8 failed data
+modules, 200 reps per case), and `results/failure_outcomes.jsonl`
+(correct/wrong-data/error counts per case). Takes several minutes at the
+default trial counts (dominated by the 200-rep failure sweep); pass
+`--trials` / `--fail-reps` to shrink it for a quick check.
+
+**`test/failure_workload.py`** runs a similar mixed workload against the
+module-files backend specifically, under every combination of repair mode
+(none/eager/deferred), which copy fails (primary/twin/both), and how many
+modules are hit (0/1/4/16/64, capped at 4 for "both"):
+
+```
+python3 test/failure_workload.py build/src results/failure_workload_raw.csv 20
+```
+
+Takes `LFSDIR` (a directory holding `lfs.py`, here `build/src`), an output
+CSV path, and trials per case as positional arguments. Writes one row per
+trial (mode, kind, k, outcome, repairs done, latency) to the given CSV.
+With 20 trials per case this takes on the order of a minute.
+
+Neither script touches `src/lfs-py.py` or the existing `test/test_*.py`
+suite; `baseline/`, `build/`, and any stray `*.log`/`*.mirror`/`*.modules`
+files they leave behind are gitignored and should not be committed.
+
 In this assignment, you will implement a simple log-structured file system in 
 either C or Python. The testing interface uses python, but I've also provided
 interface code so that an implementation in C can be called by the Python 
